@@ -40,9 +40,9 @@ class WeatherReading(BaseModel):
         return cls(
             temperatura=round((((((data[7] & 0x0F) << 8) | data[8]) - 400) / 10.0 - 32) * 5/9, 1),
             humedad=int(data[9]),
-            viento_medio=round((data[2] | ((flags_wind & 0x01) << 8)) * 0.1, 1),
-            rafaga=round((data[3] | ((flags_wind & 0x02) << 8)) * 0.1, 1),
-            direccion=int(data[4] | ((flags_wind & 0x04) << 8)),
+            viento_medio=round((data[2] | (256 if (flags_wind & 0x01) else 0)) * 0.1, 1),
+            rafaga=round((data[3] | (256 if (flags_wind & 0x02) else 0)) * 0.1, 1),
+            direccion=int(data[4] | (256 if (flags_wind & 0x04) else 0)),
             lluvia_raw=round((((data[5] & 0x0F) << 8) | data[6]) * 0.1 + rain_offset, 1)
         )
 

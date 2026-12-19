@@ -177,3 +177,68 @@ def test_database_migration_tool(tmp_path):
 
     dest_stats = get_db_stats(dest_db)
     assert dest_stats["total_rows"] == 2
+
+
+def test_descale_value_none():
+    assert descale_value(None) is None
+    assert descale_value(215) == 21.5
+
+
+def test_get_recent_and_all_records_chronological(tmp_path):
+    test_db = tmp_path / "chronological.db"
+    conn = sqlite3.connect(str(test_db))
+    conn.execute("""
+        CREATE TABLE datos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            temperatura INTEGER,
+            humedad INTEGER,
+            lluvia INTEGER,
+            viento_medio INTEGER,
+            rafaga INTEGER,
+            direccion INTEGER,
+            rssi INTEGER,
+            uptime INTEGER,
+            raw_hex TEXT
+        );
+    """)
+    conn.execute("CREATE INDEX idx_datos_timestamp ON datos(timestamp);")
+    # Inserción con IDs invertidos cronológicamente (ID 1 es 2026, ID 2 es 2024)
+    conn.execute("INSERT INTO datos (timestamp, temperatura) VALUES ('2026-10-18T12:00:00.000000', 200)")
+    conn.execute("INSERT INTO datos (timestamp, temperatura) VALUES ('2024-12-05T12:00:00.000000', 100)")
+    conn.commit()
+
+    from backend.app.utils import get_all_records
+
+    # get_recent debe devolver la fecha más reciente (2026), no el ID más alto (2024)
+    recent = get_recent(conn, limit=1)
+    assert len(recent) == 1
+    assert "2026" in recent[0]["timestamp"]
+
+    # get_all_records debe ordenar cronológicamente por timestamp ASC
+    all_recs = get_all_records(conn)
+    assert len(all_recs) == 2
+    assert "2024" in all_recs[0]["timestamp"]
+    assert "2026" in all_recs[1]["timestamp"]
+    conn.close()
+
+
+def test_wind_direction_and_gust_high_bit():
+    from backend.app.models import WeatherReading
+
+    # flags_wind (data[1]) = 0x07 -> bits 0, 1 y 2 activos (+256 a viento_medio, rafaga y direccion)
+    # data[2]=10 (viento_medio=26.6), data[3]=20 (rafaga=27.6), data[4]=65 (direccion=321)
+    # data[7]=0x02, data[8]=0x58 -> 600 -> 20F -> ~ -6.7C; data[9]=50 -> 50% hum
+    msg = bytes([
+        0xFF, 0xD4,  # Cabecera
+        0x00, 0x07,  # data[0], data[1] (flags_wind=0x07)
+        10, 20, 65,  # viento_medio, rafaga, direccion
+        0x00, 0x00,  # lluvia
+        0x02, 0x58,  # temperatura
+        50,          # humedad
+        0x00, 0x00, 0x00, 0x00
+    ])
+    reading = WeatherReading.from_raw_bytes(msg)
+    assert reading.viento_medio == 26.6
+    assert reading.rafaga == 27.6
+    assert reading.direccion == 321

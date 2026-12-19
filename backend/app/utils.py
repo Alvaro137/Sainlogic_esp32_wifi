@@ -85,10 +85,10 @@ def scale_value(value: Optional[float]) -> int:
     return int(round(value * SCALE_FACTOR))
 
 
-def descale_value(value: Optional[int]) -> float:
+def descale_value(value: Optional[int]) -> Optional[float]:
     """Convierte un entero escalado de la base de datos a su float real."""
     if value is None:
-        return 0.0
+        return None
     return value / SCALE_FACTOR
 
 
@@ -144,6 +144,19 @@ def init_db() -> None:
         );
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_datos_timestamp ON datos(timestamp);")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS resumen_diario (
+            fecha TEXT PRIMARY KEY,
+            lluvia_mm REAL NOT NULL DEFAULT 0.0,
+            temp_min REAL,
+            temp_max REAL,
+            temp_media REAL,
+            helada INTEGER NOT NULL DEFAULT 0,
+            max_rate_mmh REAL NOT NULL DEFAULT 0.0,
+            rain_duration_min INTEGER NOT NULL DEFAULT 0,
+            num_lecturas INTEGER NOT NULL DEFAULT 0
+        );
+    """)
     conn.commit()
     conn.close()
 
@@ -201,15 +214,11 @@ def get_rain_24h(db: Connection) -> Dict[str, float]:
     rain_accumulated = rain_values_mm[-1]
 
     if len(rain_values_mm) > 1:
+        from .analysis import compute_rain_delta
         for i in range(1, len(rain_values_mm)):
             current = rain_values_mm[i]
             previous = rain_values_mm[i - 1]
-
-            if current >= previous:
-                rain_24h += (current - previous)
-            else:
-                # Detección de reset de contador (ej. 409.5 -> 0.0)
-                rain_24h += (previous - current)
+            rain_24h += compute_rain_delta(previous, current)
 
     return {
         "rain_24h": round(rain_24h, 1),
@@ -218,11 +227,11 @@ def get_rain_24h(db: Connection) -> Dict[str, float]:
 
 
 def get_recent(db: Connection, limit: int = 1) -> List[Dict[str, Any]]:
-    """Obtiene los últimos registros registrados ordenados por ID descendente."""
+    """Obtiene los últimos registros registrados ordenados por timestamp descendente."""
     db.row_factory = sqlite3.Row
     cur = db.cursor()
     try:
-        cur.execute("SELECT * FROM datos ORDER BY id DESC LIMIT ?", (limit,))
+        cur.execute("SELECT * FROM datos ORDER BY timestamp DESC, id DESC LIMIT ?", (limit,))
         rows = cur.fetchall()
         return [process_db_row(row) for row in rows]
     except Exception as e:
@@ -235,7 +244,7 @@ def get_all_records(db: Connection) -> List[Dict[str, Any]]:
     db.row_factory = sqlite3.Row
     cur = db.cursor()
     try:
-        cur.execute("SELECT * FROM datos ORDER BY id ASC")
+        cur.execute("SELECT * FROM datos ORDER BY timestamp ASC, id ASC")
         rows = cur.fetchall()
         return [process_db_row(row) for row in rows]
     except Exception as e:
