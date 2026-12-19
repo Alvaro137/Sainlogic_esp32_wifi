@@ -177,3 +177,24 @@ def test_database_migration_tool(tmp_path):
 
     dest_stats = get_db_stats(dest_db)
     assert dest_stats["total_rows"] == 2
+
+
+def test_wind_direction_and_gust_high_bit():
+    from backend.app.models import WeatherReading
+
+    # flags_wind (data[1]) = 0x07 -> bits 0, 1 y 2 activos (+256 a viento_medio, rafaga y direccion)
+    # data[2]=10 (viento_medio=26.6), data[3]=20 (rafaga=27.6), data[4]=65 (direccion=321)
+    # data[7]=0x02, data[8]=0x58 -> 600 -> 20F -> ~ -6.7C; data[9]=50 -> 50% hum
+    msg = bytes([
+        0xFF, 0xD4,  # Cabecera
+        0x00, 0x07,  # data[0], data[1] (flags_wind=0x07)
+        10, 20, 65,  # viento_medio, rafaga, direccion
+        0x00, 0x00,  # lluvia
+        0x02, 0x58,  # temperatura
+        50,          # humedad
+        0x00, 0x00, 0x00, 0x00
+    ])
+    reading = WeatherReading.from_raw_bytes(msg)
+    assert reading.viento_medio == 26.6
+    assert reading.rafaga == 27.6
+    assert reading.direccion == 321
