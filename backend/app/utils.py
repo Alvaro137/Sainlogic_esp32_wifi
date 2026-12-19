@@ -85,10 +85,10 @@ def scale_value(value: Optional[float]) -> int:
     return int(round(value * SCALE_FACTOR))
 
 
-def descale_value(value: Optional[int]) -> float:
+def descale_value(value: Optional[int]) -> Optional[float]:
     """Convierte un entero escalado de la base de datos a su float real."""
     if value is None:
-        return 0.0
+        return None
     return value / SCALE_FACTOR
 
 
@@ -218,11 +218,11 @@ def get_rain_24h(db: Connection) -> Dict[str, float]:
 
 
 def get_recent(db: Connection, limit: int = 1) -> List[Dict[str, Any]]:
-    """Obtiene los últimos registros registrados ordenados por ID descendente."""
+    """Obtiene los últimos registros registrados ordenados por timestamp descendente."""
     db.row_factory = sqlite3.Row
     cur = db.cursor()
     try:
-        cur.execute("SELECT * FROM datos ORDER BY id DESC LIMIT ?", (limit,))
+        cur.execute("SELECT * FROM datos ORDER BY timestamp DESC, id DESC LIMIT ?", (limit,))
         rows = cur.fetchall()
         return [process_db_row(row) for row in rows]
     except Exception as e:
@@ -235,7 +235,7 @@ def get_all_records(db: Connection) -> List[Dict[str, Any]]:
     db.row_factory = sqlite3.Row
     cur = db.cursor()
     try:
-        cur.execute("SELECT * FROM datos ORDER BY id ASC")
+        cur.execute("SELECT * FROM datos ORDER BY timestamp ASC, id ASC")
         rows = cur.fetchall()
         return [process_db_row(row) for row in rows]
     except Exception as e:

@@ -9,7 +9,7 @@ import csv
 import sqlite3
 import pathlib
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Any
 from contextlib import asynccontextmanager
 from sqlite3 import Connection
 
@@ -231,7 +231,18 @@ async def download_csv():
     """
     Exportación del histórico de telemetría a CSV mediante streaming por bloques.
     Itera sobre el cursor SQLite usando fetchmany para evitar cargar todo el dataset en memoria.
+    Ordena cronológicamente por timestamp ASC, id ASC y asegura timestamps explícitos en UTC.
     """
+    def format_ts(ts: Optional[str]) -> str:
+        if not ts:
+            return ""
+        if ts.endswith("Z") or "+" in ts[10:] or "-" in ts[10:]:
+            return ts
+        return f"{ts}Z"
+
+    def format_val(val: Optional[Any]) -> Any:
+        return val if val is not None else ""
+
     def iter_csv():
         conn = sqlite3.connect(get_db_path(), check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -240,7 +251,7 @@ async def download_csv():
             SELECT id, timestamp, temperatura, humedad, lluvia,
                    viento_medio, rafaga, direccion, rssi, uptime, raw_hex
             FROM datos
-            ORDER BY id ASC
+            ORDER BY timestamp ASC, id ASC
         """)
 
         # 1. Cabecera CSV
@@ -263,16 +274,16 @@ async def download_csv():
                 for r in rows:
                     writer.writerow([
                         r['id'],
-                        r['timestamp'],
-                        descale_value(r['temperatura']),
-                        r['humedad'],
-                        descale_value(r['lluvia']),
-                        descale_value(r['viento_medio']),
-                        descale_value(r['rafaga']),
-                        descale_value(r['direccion']),
-                        r['rssi'],
-                        r['uptime'],
-                        r['raw_hex']
+                        format_ts(r['timestamp']),
+                        format_val(descale_value(r['temperatura'])),
+                        format_val(r['humedad']),
+                        format_val(descale_value(r['lluvia'])),
+                        format_val(descale_value(r['viento_medio'])),
+                        format_val(descale_value(r['rafaga'])),
+                        format_val(descale_value(r['direccion'])),
+                        format_val(r['rssi']),
+                        format_val(r['uptime']),
+                        format_val(r['raw_hex'])
                     ])
                 yield output.getvalue()
         finally:

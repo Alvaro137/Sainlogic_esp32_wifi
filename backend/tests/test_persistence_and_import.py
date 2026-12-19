@@ -179,6 +179,50 @@ def test_database_migration_tool(tmp_path):
     assert dest_stats["total_rows"] == 2
 
 
+def test_descale_value_none():
+    assert descale_value(None) is None
+    assert descale_value(215) == 21.5
+
+
+def test_get_recent_and_all_records_chronological(tmp_path):
+    test_db = tmp_path / "chronological.db"
+    conn = sqlite3.connect(str(test_db))
+    conn.execute("""
+        CREATE TABLE datos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            temperatura INTEGER,
+            humedad INTEGER,
+            lluvia INTEGER,
+            viento_medio INTEGER,
+            rafaga INTEGER,
+            direccion INTEGER,
+            rssi INTEGER,
+            uptime INTEGER,
+            raw_hex TEXT
+        );
+    """)
+    conn.execute("CREATE INDEX idx_datos_timestamp ON datos(timestamp);")
+    # Inserción con IDs invertidos cronológicamente (ID 1 es 2026, ID 2 es 2024)
+    conn.execute("INSERT INTO datos (timestamp, temperatura) VALUES ('2026-10-18T12:00:00.000000', 200)")
+    conn.execute("INSERT INTO datos (timestamp, temperatura) VALUES ('2024-12-05T12:00:00.000000', 100)")
+    conn.commit()
+
+    from backend.app.utils import get_all_records
+
+    # get_recent debe devolver la fecha más reciente (2026), no el ID más alto (2024)
+    recent = get_recent(conn, limit=1)
+    assert len(recent) == 1
+    assert "2026" in recent[0]["timestamp"]
+
+    # get_all_records debe ordenar cronológicamente por timestamp ASC
+    all_recs = get_all_records(conn)
+    assert len(all_recs) == 2
+    assert "2024" in all_recs[0]["timestamp"]
+    assert "2026" in all_recs[1]["timestamp"]
+    conn.close()
+
+
 def test_wind_direction_and_gust_high_bit():
     from backend.app.models import WeatherReading
 
