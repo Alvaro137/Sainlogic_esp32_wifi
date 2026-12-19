@@ -740,6 +740,18 @@ body {
   color: #b91c1c;
 }
 
+.badge-estimada {
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px dashed #94a3b8;
+}
+
+.useful-rain-card .badge-estimada {
+  background: rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
 /* Tarjeta Última lluvia útil */
 .useful-card,
 .useful-rain-card {
@@ -974,6 +986,48 @@ body {
 
 .k-diff.neutral {
   color: var(--text-muted);
+}
+
+.k-diff.warn {
+  color: #b45309;
+  background: #fef3c7;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-family: 'Inter', sans-serif;
+  font-size: 0.7rem;
+}
+
+.climo-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: var(--radius-md);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: #78350f;
+}
+
+.climo-note i {
+  margin-top: 2px;
+  color: #d97706;
+}
+
+.p-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: #fef3c7;
+  color: #b45309;
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .chart-box,

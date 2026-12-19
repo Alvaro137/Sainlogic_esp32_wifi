@@ -1,6 +1,9 @@
 /**
  * Vista de Análisis Agrometeorológico — El tiempo en Espadaña
  * Climograma del Año Agrícola + Superávit Hídrico + Intensidad de Lluvia.
+ *
+ * La estación estuvo meses sin enviar datos: los meses sin cobertura suficiente se muestran como
+ * "sin datos" y se excluyen de las comparaciones entre campañas (nunca como 0 mm).
  */
 
 (function () {
@@ -13,9 +16,18 @@
     let compareYearKey = null;
     let climoChart = null;
 
+    const RAIN_BLUE = "#0284c7";
+    const RAIN_BLUE_PARTIAL = "rgba(2, 132, 199, 0.35)";
+    const PREV_GREY = "#cbd5e1";
+    const PREV_GREY_PARTIAL = "rgba(203, 213, 225, 0.5)";
+
     function fmtNum(val, decimals = 1) {
         if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
         return Number(val).toFixed(decimals).replace(".", ",");
+    }
+
+    function fmtPct(frac) {
+        return `${Math.round((frac || 0) * 100)} %`;
     }
 
     function fmtDuration(mins) {
@@ -44,6 +56,14 @@
         return `rain-pill pill-${slug}`;
     }
 
+    function minCoverage() {
+        const v = analysisData && analysisData.agricultural_years.min_coverage;
+        return typeof v === "number" ? v : 0.8;
+    }
+
+    // ------------------------------------------------------------------
+    // Tabla de periodos
+    // ------------------------------------------------------------------
     function renderPeriods(periods) {
         const tbody = document.getElementById("periods-tbody");
         if (!tbody || !periods) return;
@@ -64,9 +84,18 @@
                 ? `<span class="pico-rate">${fmtNum(p.max_rate_mmh)} L/h</span>`
                 : '<span class="pico-zero">—</span>';
 
+            let sub = p.sub || "";
+            let warn = "";
+            if (p.total_days > 1 && p.known_days < p.total_days) {
+                const partial = p.known_days < p.total_days * minCoverage();
+                warn = ` <span class="p-warn" title="La estación no envió datos algunos días de este periodo">`
+                    + `<i class="fa-solid fa-triangle-exclamation"></i> ${p.known_days}/${p.total_days} días</span>`;
+                if (partial) sub = "";
+            }
+
             return `
                 <tr>
-                    <td class="p-label">${p.label} <span class="p-sub">${p.sub || ""}</span></td>
+                    <td class="p-label">${p.label} <span class="p-sub">${sub}</span>${warn}</td>
                     <td class="num mono rain-cell ${isZero ? "zero" : ""}">${rainTxt}</td>
                     <td class="num mono min-cell">${minTxt}</td>
                     <td class="num mono max-cell">${maxTxt}</td>
@@ -76,6 +105,9 @@
         }).join("");
     }
 
+    // ------------------------------------------------------------------
+    // Última lluvia útil
+    // ------------------------------------------------------------------
     function renderLastUsefulRain(useful) {
         const daysEl = document.getElementById("useful-days");
         const dateEl = document.getElementById("useful-date");
@@ -108,11 +140,14 @@
         badgeEl.textContent = useful.label || "Lluvia";
         badgeEl.className = `rain-badge badge-${useful.slug || "lluvia"}`;
         descEl.textContent = useful.description || "";
-        mmEl.textContent = `${fmtNum(useful.rain_mm)} L/m²`;
+        mmEl.textContent = `${useful.estimated ? "≈ " : ""}${fmtNum(useful.rain_mm)} L/m²`;
         rateEl.textContent = useful.max_rate_mmh > 0 ? `${fmtNum(useful.max_rate_mmh)} L/h` : "--";
         durEl.textContent = fmtDuration(useful.duration_min);
     }
 
+    // ------------------------------------------------------------------
+    // Intensidad
+    // ------------------------------------------------------------------
     function renderIntensity(intensity) {
         if (!intensity) return;
 
@@ -152,6 +187,9 @@
         });
     }
 
+    // ------------------------------------------------------------------
+    // Campañas, cobertura y comparabilidad
+    // ------------------------------------------------------------------
     function setupCompareSelector(ag) {
         const select = document.getElementById("compare-year");
         if (!select || !ag) return;
@@ -181,42 +219,108 @@
         select.value = compareYearKey;
     }
 
+    function monthHasData(year, i) {
+        return year.rain_monthly[i] !== null && year.rain_monthly[i] !== undefined;
+    }
+
+    function monthIsComplete(year, i) {
+        return monthHasData(year, i) && (year.rain_coverage[i] || 0) >= minCoverage();
+    }
+
+    /** Meses (0..11) hasta el actual en los que ambas campañas tienen datos suficientes. */
+    function comparableMonths(ag, cur, prev) {
+        return Array.from({ length: 12 }, (_, i) =>
+            i <= ag.current_month_index && monthIsComplete(cur, i) && (!prev || monthIsComplete(prev, i))
+        );
+    }
+
     function renderKpis(ag) {
         const cur = ag.years[ag.current_year];
         const prev = compareYearKey ? ag.years[compareYearKey] : null;
-
         const rainEl = document.getElementById("kpi-rain");
         const tempEl = document.getElementById("kpi-temp");
         const frostEl = document.getElementById("kpi-frost");
-
         if (!cur) return;
 
-        // Lluvia campaña (Oct -> hoy)
-        let rainDiffHtml = "";
-        if (prev && prev.ytd_rain !== null && prev.ytd_rain !== undefined) {
+        const min = minCoverage();
+        const curRainOk = cur.ytd_rain_coverage >= min;
+        const prevRainOk = prev ? prev.ytd_rain_coverage >= min : false;
+        const curTempOk = cur.ytd_temp_coverage >= min;
+        const prevTempOk = prev ? prev.ytd_temp_coverage >= min : false;
+
+        // Lluvia de la campaña (1 oct -> hoy)
+        let rainDiff = "";
+        if (prev && curRainOk && prevRainOk) {
             const diff = cur.ytd_rain - prev.ytd_rain;
             const sign = diff >= 0 ? "+" : "";
-            const cls = diff >= 0 ? "pos" : "neg";
-            rainDiffHtml = `<span class="k-diff ${cls}">${sign}${fmtNum(diff)} L</span>`;
+            rainDiff = `<span class="k-diff ${diff >= 0 ? "pos" : "neg"}">${sign}${fmtNum(diff)} L</span>`;
+        } else if (prev) {
+            rainDiff = `<span class="k-diff warn" title="${compareYearKey}: datos de ${fmtPct(prev.ytd_rain_coverage)} de los días">`
+                + "sin base comparable</span>";
         }
-        rainEl.innerHTML = `${fmtNum(cur.ytd_rain)} L/m² ${rainDiffHtml}`;
+        const rainNote = curRainOk
+            ? ""
+            : ` <span class="k-diff warn" title="Datos de ${fmtPct(cur.ytd_rain_coverage)} de los días">parcial</span>`;
+        rainEl.innerHTML = `${fmtNum(cur.ytd_rain)} L/m²${rainNote} ${rainDiff}`;
 
-        // Tª media campaña
-        let tempDiffHtml = "";
-        if (cur.ytd_temp_mean !== null && prev && prev.ytd_temp_mean !== null) {
-            const tdiff = cur.ytd_temp_mean - prev.ytd_temp_mean;
-            const sign = tdiff >= 0 ? "+" : "";
-            tempDiffHtml = `<span class="k-diff neutral">${sign}${fmtNum(tdiff)} °C</span>`;
+        // Temperatura media
+        if (cur.ytd_temp_mean === null || cur.ytd_temp_mean === undefined) {
+            tempEl.textContent = "--";
+        } else {
+            let diff = "";
+            if (prev && curTempOk && prevTempOk && prev.ytd_temp_mean !== null) {
+                const d = cur.ytd_temp_mean - prev.ytd_temp_mean;
+                diff = `<span class="k-diff neutral">${d >= 0 ? "+" : ""}${fmtNum(d)} °C</span>`;
+            } else if (prev) {
+                diff = '<span class="k-diff warn">sin base comparable</span>';
+            }
+            const note = curTempOk
+                ? ""
+                : ` <span class="k-diff warn" title="Datos de ${fmtPct(cur.ytd_temp_coverage)} de los días">parcial</span>`;
+            tempEl.innerHTML = `${fmtNum(cur.ytd_temp_mean)} °C${note} ${diff}`;
         }
-        tempEl.innerHTML = cur.ytd_temp_mean !== null
-            ? `${fmtNum(cur.ytd_temp_mean)} °C ${tempDiffHtml}`
-            : "--";
 
         // Días de helada
-        const prevFrostHtml = prev
-            ? `<span class="k-diff neutral">(ant. ${prev.ytd_frost_days})</span>`
+        const prevFrost = prev
+            ? (prevTempOk ? `<span class="k-diff neutral">(ant. ${prev.ytd_frost_days})</span>`
+                          : '<span class="k-diff warn" title="Campaña anterior sin datos suficientes">(ant. n/d)</span>')
             : "";
-        frostEl.innerHTML = `${cur.ytd_frost_days} días ${prevFrostHtml}`;
+        const frostNote = curTempOk ? "" : ' <span class="k-diff warn">≥</span>';
+        frostEl.innerHTML = `${frostNote}${cur.ytd_frost_days} días ${prevFrost}`;
+    }
+
+    function renderNote(ag, cur, prev, comparable) {
+        const el = document.getElementById("climo-note");
+        if (!el) return;
+        const lines = [];
+
+        const excluded = [];
+        for (let i = 0; i <= ag.current_month_index; i++) {
+            if (comparable[i]) continue;
+            const c = cur.rain_coverage[i] || 0;
+            const p = prev ? (prev.rain_coverage[i] || 0) : null;
+            if (currentMode === "superavit" && prev) {
+                excluded.push(`${ag.months[i]} (${fmtPct(c)} / ${fmtPct(p)})`);
+            } else if (c < minCoverage()) {
+                excluded.push(`${ag.months[i]} (${c > 0 ? fmtPct(c) : "sin datos"})`);
+            }
+        }
+        if (currentMode === "superavit" && prev) {
+            if (excluded.length) {
+                lines.push(`<strong>Meses excluidos por falta de datos</strong> (campaña actual / ${compareYearKey}): ${excluded.join(", ")}.`);
+            }
+            if (!comparable.some(Boolean)) {
+                lines.push("No hay ningún mes con datos suficientes en ambas campañas todavía.");
+            }
+        } else if (excluded.length) {
+            lines.push(`<strong>Datos incompletos</strong> en ${ag.current_year}: ${excluded.join(", ")}. `
+                + "Las barras claras indican meses parciales.");
+        }
+
+        el.innerHTML = lines.length
+            ? `<i class="fa-solid fa-circle-info"></i><span>${lines.join(" ")}</span>`
+            : "";
+        el.style.display = lines.length ? "flex" : "none";
     }
 
     function renderLegend(ag) {
@@ -228,15 +332,16 @@
 
         if (currentMode === "mensual") {
             legendEl.innerHTML = `
-                <span><i class="lg-bar" style="background:#0284c7"></i> Lluvia ${curLabel}</span>
-                ${cmpLabel ? `<span><i class="lg-bar" style="background:#cbd5e1"></i> Lluvia ${cmpLabel}</span>` : ""}
+                <span><i class="lg-bar" style="background:${RAIN_BLUE}"></i> Lluvia ${curLabel}</span>
+                ${cmpLabel ? `<span><i class="lg-bar" style="background:${PREV_GREY}"></i> Lluvia ${cmpLabel}</span>` : ""}
+                <span><i class="lg-bar" style="background:${RAIN_BLUE_PARTIAL}"></i> Mes con datos parciales</span>
                 <span><i class="lg-line" style="background:#ea580c"></i> Tª Máx ${curLabel}</span>
                 <span><i class="lg-line" style="background:#0369a1"></i> Tª Mín ${curLabel}</span>
                 ${cmpLabel ? `<span><i class="lg-line-dash"></i> Tª Media ${cmpLabel}</span>` : ""}
             `;
         } else {
             legendEl.innerHTML = `
-                <span><i class="lg-line" style="background:#0284c7"></i> Acumulada ${curLabel}</span>
+                <span><i class="lg-line" style="background:${RAIN_BLUE}"></i> Acumulada ${curLabel}</span>
                 ${cmpLabel ? `<span><i class="lg-line-dash" style="border-color:#1e3a2b"></i> Acumulada ${cmpLabel}</span>` : ""}
                 ${cmpLabel ? `<span><i class="lg-bar" style="background:rgba(22,163,74,0.35)"></i> Superávit de agua</span>` : ""}
                 ${cmpLabel ? `<span><i class="lg-bar" style="background:rgba(217,119,6,0.35)"></i> Déficit de agua</span>` : ""}
@@ -246,6 +351,23 @@
         }
     }
 
+    /** Acumulado solo sobre los meses comparables; el resto queda como hueco (null). */
+    function cumulativeOver(year, comparable) {
+        let running = 0;
+        return year.rain_monthly.map((v, i) => {
+            if (!comparable[i]) return null;
+            running += v || 0;
+            return Math.round(running * 10) / 10;
+        });
+    }
+
+    function barColors(year, full, partial) {
+        return year.rain_monthly.map((_, i) => (monthIsComplete(year, i) ? full : partial));
+    }
+
+    // ------------------------------------------------------------------
+    // Climograma / Superávit
+    // ------------------------------------------------------------------
     function renderClimograma() {
         if (!analysisData || typeof Chart === "undefined") return;
         const ag = analysisData.agricultural_years;
@@ -257,6 +379,8 @@
 
         const titleEl = document.getElementById("climo-title");
         const subEl = document.getElementById("climo-subtitle");
+        const comparable = comparableMonths(ag, cur, prev);
+
         if (currentMode === "mensual") {
             titleEl.textContent = `Climograma del Año Agrícola (${ag.current_year})`;
             subEl.textContent = prev
@@ -265,16 +389,16 @@
         } else {
             titleEl.textContent = `Superávit / Déficit Hídrico (${ag.current_year})`;
             subEl.textContent = prev
-                ? `Lluvia acumulada (verde = más agua que ${compareYearKey} · ámbar = por debajo) y Tª media`
+                ? `Lluvia acumulada solo en meses con datos en ambas campañas (verde = más agua que ${compareYearKey}, ámbar = menos)`
                 : "Evolución acumulada de lluvia y temperatura media desde el 1 de octubre";
         }
 
         renderKpis(ag);
         renderLegend(ag);
+        renderNote(ag, cur, prev, comparable);
 
         const canvas = document.getElementById("climoChart");
         if (!canvas) return;
-
         if (climoChart) {
             climoChart.destroy();
             climoChart = null;
@@ -286,7 +410,8 @@
                 type: "bar",
                 label: `Lluvia ${ag.current_year}`,
                 data: cur.rain_monthly,
-                backgroundColor: "#0284c7",
+                coverage: cur.rain_coverage,
+                backgroundColor: barColors(cur, RAIN_BLUE, RAIN_BLUE_PARTIAL),
                 borderRadius: 5,
                 yAxisID: "yRain",
                 order: 2,
@@ -296,36 +421,39 @@
                     type: "bar",
                     label: `Lluvia ${compareYearKey}`,
                     data: prev.rain_monthly,
-                    backgroundColor: "#cbd5e1",
+                    coverage: prev.rain_coverage,
+                    backgroundColor: barColors(prev, PREV_GREY, PREV_GREY_PARTIAL),
                     borderRadius: 5,
                     yAxisID: "yRain",
                     order: 3,
                 });
             }
-            datasets.push({
-                type: "line",
-                label: `Tª Máx ${ag.current_year}`,
-                data: cur.temp_max,
-                borderColor: "#ea580c",
-                backgroundColor: "#ea580c",
-                borderWidth: 2.5,
-                pointRadius: 4,
-                tension: 0.3,
-                yAxisID: "yTemp",
-                order: 1,
-            });
-            datasets.push({
-                type: "line",
-                label: `Tª Mín ${ag.current_year}`,
-                data: cur.temp_min,
-                borderColor: "#0369a1",
-                backgroundColor: "#0369a1",
-                borderWidth: 2,
-                pointRadius: 3.5,
-                tension: 0.3,
-                yAxisID: "yTemp",
-                order: 1,
-            });
+            datasets.push(
+                {
+                    type: "line",
+                    label: `Tª Máx ${ag.current_year}`,
+                    data: cur.temp_max,
+                    borderColor: "#ea580c",
+                    backgroundColor: "#ea580c",
+                    borderWidth: 2.5,
+                    pointRadius: 4,
+                    tension: 0.3,
+                    yAxisID: "yTemp",
+                    order: 1,
+                },
+                {
+                    type: "line",
+                    label: `Tª Mín ${ag.current_year}`,
+                    data: cur.temp_min,
+                    borderColor: "#0369a1",
+                    backgroundColor: "#0369a1",
+                    borderWidth: 2,
+                    pointRadius: 3.5,
+                    tension: 0.3,
+                    yAxisID: "yTemp",
+                    order: 1,
+                }
+            );
             if (prev) {
                 datasets.push({
                     type: "line",
@@ -341,36 +469,33 @@
                 });
             }
         } else {
-            // Modo Acumulado + Superávit/Déficit
             datasets.push({
                 type: "line",
                 label: `Acumulada ${ag.current_year}`,
-                data: cur.rain_cumulative,
-                borderColor: "#0284c7",
+                data: cumulativeOver(cur, comparable),
+                borderColor: RAIN_BLUE,
                 backgroundColor: "rgba(2, 132, 199, 0.12)",
                 borderWidth: 3,
                 pointRadius: 4,
-                pointBackgroundColor: "#0284c7",
+                pointBackgroundColor: RAIN_BLUE,
                 tension: 0.25,
+                spanGaps: false,
                 yAxisID: "yRain",
                 fill: prev
-                    ? {
-                        target: 1,
-                        above: "rgba(22, 163, 74, 0.24)",
-                        below: "rgba(217, 119, 6, 0.24)",
-                    }
+                    ? { target: 1, above: "rgba(22, 163, 74, 0.24)", below: "rgba(217, 119, 6, 0.24)" }
                     : true,
             });
             if (prev) {
                 datasets.push({
                     type: "line",
                     label: `Acumulada ${compareYearKey}`,
-                    data: prev.rain_cumulative,
+                    data: cumulativeOver(prev, comparable),
                     borderColor: "#1e3a2b",
                     borderWidth: 2,
                     borderDash: [5, 4],
                     pointRadius: 2,
                     tension: 0.25,
+                    spanGaps: false,
                     yAxisID: "yRain",
                     fill: false,
                 });
@@ -404,10 +529,7 @@
         Chart.defaults.color = "#64748b";
 
         climoChart = new Chart(canvas, {
-            data: {
-                labels: ag.months,
-                datasets,
-            },
+            data: { labels: ag.months, datasets },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
@@ -422,7 +544,12 @@
                                 if (ctx.parsed.y === null || ctx.parsed.y === undefined) return null;
                                 const isTemp = ctx.dataset.yAxisID === "yTemp";
                                 const unit = isTemp ? " °C" : " L/m²";
-                                return `${ctx.dataset.label}: ${fmtNum(ctx.parsed.y)}${unit}`;
+                                let text = `${ctx.dataset.label}: ${fmtNum(ctx.parsed.y)}${unit}`;
+                                const cov = ctx.dataset.coverage;
+                                if (cov && cov[ctx.dataIndex] !== null && cov[ctx.dataIndex] < minCoverage()) {
+                                    text += ` (datos de ${fmtPct(cov[ctx.dataIndex])} de los días)`;
+                                }
+                                return text;
                             },
                         },
                     },
@@ -434,19 +561,13 @@
                         position: "left",
                         beginAtZero: true,
                         grid: { color: "#f1f5f9" },
-                        ticks: {
-                            color: "#0369a1",
-                            callback: (v) => `${v} L`,
-                        },
+                        ticks: { color: "#0369a1", callback: (v) => `${v} L` },
                     },
                     yTemp: {
                         type: "linear",
                         position: "right",
                         grid: { drawOnChartArea: false },
-                        ticks: {
-                            color: "#ea580c",
-                            callback: (v) => `${v}°C`,
-                        },
+                        ticks: { color: "#ea580c", callback: (v) => `${v}°C` },
                     },
                 },
             },

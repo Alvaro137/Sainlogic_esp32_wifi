@@ -1,4 +1,4 @@
-const CACHE_NAME = "meteo-pwa-v5";
+const CACHE_NAME = "meteo-pwa-v6";
 const STATIC_ASSETS = [
   "/meteo/",
   "/meteo/analisis",
