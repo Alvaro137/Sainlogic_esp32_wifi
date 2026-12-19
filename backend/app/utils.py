@@ -144,19 +144,6 @@ def init_db() -> None:
         );
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_datos_timestamp ON datos(timestamp);")
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS resumen_diario (
-            fecha TEXT PRIMARY KEY,
-            lluvia_mm REAL NOT NULL DEFAULT 0.0,
-            temp_min REAL,
-            temp_max REAL,
-            temp_media REAL,
-            helada INTEGER NOT NULL DEFAULT 0,
-            max_rate_mmh REAL NOT NULL DEFAULT 0.0,
-            rain_duration_min INTEGER NOT NULL DEFAULT 0,
-            num_lecturas INTEGER NOT NULL DEFAULT 0
-        );
-    """)
     conn.commit()
     conn.close()
 
@@ -197,28 +184,27 @@ def get_rain_24h(db: Connection) -> Dict[str, float]:
     time_limit = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%f")
 
     cursor.execute("""
-        SELECT lluvia FROM datos WHERE timestamp >= ? ORDER BY timestamp ASC
+        SELECT lluvia, timestamp FROM datos WHERE timestamp >= ? ORDER BY timestamp ASC, id ASC
     """, (time_limit,))
 
-    rows = cursor.fetchall()
+    rows = [r for r in cursor.fetchall() if r[0] is not None]
 
     if not rows:
         return {"rain_24h": 0.0, "rain_accumulated": 0.0}
 
-    rain_values_mm = [v[0] / SCALE_FACTOR for v in rows if v[0] is not None]
-
-    if not rain_values_mm:
-        return {"rain_24h": 0.0, "rain_accumulated": 0.0}
+    rain_values_mm = [v[0] / SCALE_FACTOR for v in rows]
 
     rain_24h = 0.0
     rain_accumulated = rain_values_mm[-1]
 
     if len(rain_values_mm) > 1:
-        from .analysis import compute_rain_delta
+        from .analysis import compute_rain_delta, parse_utc_timestamp
+        times = [parse_utc_timestamp(r[1]) for r in rows]
         for i in range(1, len(rain_values_mm)):
-            current = rain_values_mm[i]
-            previous = rain_values_mm[i - 1]
-            rain_24h += compute_rain_delta(previous, current)
+            dt_s = None
+            if times[i] is not None and times[i - 1] is not None:
+                dt_s = (times[i] - times[i - 1]).total_seconds()
+            rain_24h += compute_rain_delta(rain_values_mm[i - 1], rain_values_mm[i], dt_s)
 
     return {
         "rain_24h": round(rain_24h, 1),

@@ -7,11 +7,12 @@ Europe/Madrid) para consultas instantáneas (<20 ms) con mínimo desgaste del pe
 
 from __future__ import annotations
 
+import calendar
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from sqlite3 import Connection
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 MADRID_TZ = ZoneInfo("Europe/Madrid")
@@ -74,269 +75,340 @@ def parse_utc_timestamp(ts: str) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def compute_rain_delta(prev_mm: float, curr_mm: float, dt_seconds: Optional[float] = None) -> float:
-    """
-    Calcula el incremento real de lluvia entre dos lecturas consecutivas del contador acumulado,
-    manejando reinicios del contador (ej. 409.5 -> 0.0 o cambio de pilas) y descartando saltos espurios.
-    """
-    if curr_mm >= prev_mm:
-        delta = curr_mm - prev_mm
-        # Descartar saltos corruptos (> 30 mm en menos de 5 minutos)
-        if dt_seconds is not None and dt_seconds < 300 and delta > 30.0:
-            return 0.0
-        # Descartar saltos absurdos puntuales (> 150 mm en un solo paso)
-        if delta > 150.0:
-            return 0.0
-        return delta
+# ---------------------------------------------------------------------------
+# Clasificación de cada paso del contador acumulado de lluvia
+# ---------------------------------------------------------------------------
+LIVE_MAX_GAP_S = 30 * 60            # intervalo "continuo": la estación estaba enviando datos
+ESTIMATE_MAX_GAP_DAYS = 7           # hasta aquí repartimos la lluvia caída sin conexión
+MAX_LIVE_RATE_MMH = 200.0           # por encima es un salto espurio del contador
+MIN_RATE_WINDOW_S = 300.0           # suelo de dt para no inflar la tasa si dos lecturas llegan casi juntas
+MAX_GAP_MM_PER_DAY = 150.0          # plausibilidad de la lluvia acumulada durante un hueco
+SUMMARY_SCHEMA_VERSION = 2
+MIN_MONTH_COVERAGE = 0.8            # fracción de días con dato para tratar un mes como comparable
+STAT_MIN_TEMP_DAYS = 5              # días con datos para dar una media mensual de temperatura
 
-    # Reinicio de contador (curr_mm < prev_mm): solo sumamos lo acumulado tras el cero si es plausible
-    if 0.0 <= curr_mm <= 50.0:
-        return curr_mm
-    return 0.0
+
+def classify_rain_step(prev_mm: float, curr_mm: float, dt_seconds: Optional[float]) -> Tuple[str, float]:
+    """
+    Interpreta el paso del contador acumulado entre dos lecturas consecutivas.
+    Devuelve (tipo, mm):
+      - "live":   lluvia medida con la estación enviando datos (dt <= 30 min). Sirve para intensidad.
+      - "gap":    la estación estuvo sin conexión (30 min < dt <= 7 días). El contador sigue sumando,
+                  así que los mm son reales pero no sabemos cuándo cayeron: se reparten.
+      - "glitch": salto físicamente imposible del contador. Se ignora.
+      - "skip":   hueco demasiado largo (> 7 días) para atribuir la lluvia a ningún día.
+    """
+    dt = max(0.0, float(dt_seconds)) if dt_seconds is not None else 0.0
+
+    if curr_mm < prev_mm:
+        # Reinicio del contador (cambio de pilas, nuevo offset): solo cuenta lo acumulado tras el cero.
+        mm = curr_mm if 0.0 <= curr_mm <= 50.0 else 0.0
+        if dt <= LIVE_MAX_GAP_S:
+            return "live", mm
+        if dt <= ESTIMATE_MAX_GAP_DAYS * 86400:
+            return "gap", mm
+        return "skip", 0.0
+
+    delta = curr_mm - prev_mm
+    if dt <= LIVE_MAX_GAP_S:
+        rate = delta / (max(dt, MIN_RATE_WINDOW_S) / 3600.0)
+        if rate > MAX_LIVE_RATE_MMH:
+            return "glitch", 0.0
+        return "live", delta
+    if dt <= ESTIMATE_MAX_GAP_DAYS * 86400:
+        if delta > MAX_GAP_MM_PER_DAY * max(dt / 86400.0, 1.0):
+            return "glitch", 0.0
+        return "gap", delta
+    return "skip", 0.0
+
+
+def compute_rain_delta(prev_mm: float, curr_mm: float, dt_seconds: Optional[float] = None) -> float:
+    """mm de lluvia entre dos lecturas del contador (ignora saltos espurios; incluye lluvia de huecos)."""
+    kind, mm = classify_rain_step(prev_mm, curr_mm, dt_seconds)
+    return mm if kind in ("live", "gap") else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Tabla resumen_diario (v2)
+# ---------------------------------------------------------------------------
+_SUMMARY_COLUMNS = (
+    "fecha", "lluvia_mm", "lluvia_estimada_mm", "temp_min", "temp_max", "temp_media",
+    "helada", "max_rate_mmh", "rain_duration_min", "cobertura_h", "num_lecturas",
+)
 
 
 def ensure_summary_table(db: Connection) -> None:
-    """Crea la tabla preagregada `resumen_diario` si no existe."""
+    """
+    Crea `resumen_diario`. Es una tabla derivada: si el algoritmo cambia (user_version < 2) se
+    descarta y se reconstruye desde `datos` en la siguiente sincronización.
+    """
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version < SUMMARY_SCHEMA_VERSION:
+        db.execute("DROP TABLE IF EXISTS resumen_diario")
     db.execute("""
         CREATE TABLE IF NOT EXISTS resumen_diario (
             fecha TEXT PRIMARY KEY,
             lluvia_mm REAL NOT NULL DEFAULT 0.0,
+            lluvia_estimada_mm REAL NOT NULL DEFAULT 0.0,
             temp_min REAL,
             temp_max REAL,
             temp_media REAL,
             helada INTEGER NOT NULL DEFAULT 0,
             max_rate_mmh REAL NOT NULL DEFAULT 0.0,
             rain_duration_min INTEGER NOT NULL DEFAULT 0,
+            cobertura_h REAL NOT NULL DEFAULT 0.0,
             num_lecturas INTEGER NOT NULL DEFAULT 0
         );
     """)
+    if version < SUMMARY_SCHEMA_VERSION:
+        db.execute(f"PRAGMA user_version = {SUMMARY_SCHEMA_VERSION}")
     db.commit()
 
 
-def _aggregate_day_rows(rows: List[Tuple[datetime, Optional[float], Optional[float]]]) -> Dict[str, Any]:
-    """
-    Agrega las lecturas de un solo día: (dt_utc, temp_c, rain_acc_mm).
-    Devuelve lluvia total, mín/máx/media de temperatura, helada, intensidad máx (ventana 30m) y duración.
-    """
-    temps: List[float] = []
-    rain_total = 0.0
-    prev_rain: Optional[float] = None
-    prev_dt: Optional[datetime] = None
+class _DayAcc:
+    """Acumulador diario en streaming (sin guardar lecturas en memoria)."""
 
-    # Ventana deslizante de 30 minutos para intensidad máxima en mm/h
-    window: deque[Tuple[float, float]] = deque()
+    __slots__ = ("n", "t_min", "t_max", "t_sum", "t_n", "rain_live", "rain_est",
+                 "max_rate", "first_rain", "last_rain", "cov_s")
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.t_min: Optional[float] = None
+        self.t_max: Optional[float] = None
+        self.t_sum = 0.0
+        self.t_n = 0
+        self.rain_live = 0.0
+        self.rain_est = 0.0
+        self.max_rate = 0.0
+        self.first_rain: Optional[float] = None
+        self.last_rain: Optional[float] = None
+        self.cov_s = 0.0
+
+    def add_temp(self, t: float) -> None:
+        self.t_min = t if self.t_min is None else min(self.t_min, t)
+        self.t_max = t if self.t_max is None else max(self.t_max, t)
+        self.t_sum += t
+        self.t_n += 1
+
+    def to_record(self) -> Dict[str, Any]:
+        t_min = round(self.t_min, 1) if self.t_min is not None else None
+        duration = 0
+        if self.first_rain is not None and self.last_rain is not None:
+            duration = max(1, int(round((self.last_rain - self.first_rain) / 60.0)))
+        return {
+            "lluvia_mm": round(self.rain_live + self.rain_est, 1),
+            "lluvia_estimada_mm": round(self.rain_est, 1),
+            "temp_min": t_min,
+            "temp_max": round(self.t_max, 1) if self.t_max is not None else None,
+            "temp_media": round(self.t_sum / self.t_n, 1) if self.t_n else None,
+            "helada": 1 if (t_min is not None and t_min <= 0.0) else 0,
+            "max_rate_mmh": round(self.max_rate, 1),
+            "rain_duration_min": duration,
+            "cobertura_h": round(self.cov_s / 3600.0, 1),
+            "num_lecturas": self.n,
+        }
+
+
+def _madrid_day_bounds(d: date) -> Tuple[datetime, datetime]:
+    start = datetime(d.year, d.month, d.day, tzinfo=MADRID_TZ).astimezone(timezone.utc)
+    nxt = d + timedelta(days=1)
+    end = datetime(nxt.year, nxt.month, nxt.day, tzinfo=MADRID_TZ).astimezone(timezone.utc)
+    return start, end
+
+
+def _fold_readings(
+    readings: Iterable[Tuple[datetime, Optional[float], Optional[float]]],
+    carry: Optional[Tuple[datetime, float]] = None,
+) -> Tuple[Dict[date, _DayAcc], deque, Optional[datetime]]:
+    """
+    Recorre lecturas ordenadas (dt_utc, temp_c, lluvia_acumulada_mm) y reparte temperatura y lluvia por día
+    local (Europe/Madrid). `carry` es la última lectura anterior al primer día a calcular.
+    Devuelve (días, ventana de intensidad de los últimos 30 min, instante de la última lectura).
+    """
+    days: Dict[date, _DayAcc] = {}
+    window: deque = deque()
     window_sum = 0.0
-    max_rate_mmh = 0.0
-    first_rain_ts: Optional[float] = None
-    last_rain_ts: Optional[float] = None
+    prev_dt: Optional[datetime] = carry[0] if carry else None
+    prev_rain: Optional[float] = carry[1] if carry else None
+    last_dt: Optional[datetime] = None
 
-    for dt_utc, temp_c, rain_mm in rows:
+    for dt_utc, temp_c, rain_mm in readings:
+        day = dt_utc.astimezone(MADRID_TZ).date()
+        acc = days.get(day)
+        if acc is None:
+            acc = days[day] = _DayAcc()
+        acc.n += 1
+        last_dt = dt_utc
         if temp_c is not None and -40.0 <= temp_c <= 65.0:
-            temps.append(temp_c)
+            acc.add_temp(temp_c)
+        if rain_mm is None:
+            continue
 
-        if rain_mm is not None:
-            ts_sec = dt_utc.timestamp()
-            if prev_rain is not None:
-                dt_sec = (ts_sec - prev_dt.timestamp()) if prev_dt is not None else None
-                delta = compute_rain_delta(prev_rain, rain_mm, dt_sec)
-                if delta > 0.0:
-                    rain_total += delta
-                    window.append((ts_sec, delta))
-                    window_sum += delta
-                    if first_rain_ts is None:
-                        first_rain_ts = ts_sec
-                    last_rain_ts = ts_sec
-
-                    cutoff = ts_sec - RATE_WINDOW_SECONDS
-                    while window and window[0][0] < cutoff:
-                        _, old_delta = window.popleft()
-                        window_sum -= old_delta
-
-                    # Ventana de 30 min -> * 2 para convertir a mm/h
+        if prev_rain is not None and prev_dt is not None:
+            dt_s = (dt_utc - prev_dt).total_seconds()
+            kind, mm = classify_rain_step(prev_rain, rain_mm, dt_s)
+            if kind == "live":
+                acc.cov_s += max(dt_s, 0.0)
+                if mm > 0.0:
+                    acc.rain_live += mm
+                    ts = dt_utc.timestamp()
+                    window.append((ts, mm))
+                    window_sum += mm
+                    while window and window[0][0] < ts - RATE_WINDOW_SECONDS:
+                        window_sum -= window.popleft()[1]
                     rate = window_sum * (3600.0 / RATE_WINDOW_SECONDS)
-                    if rate > max_rate_mmh:
-                        max_rate_mmh = rate
-            prev_rain = rain_mm
-            prev_dt = dt_utc
+                    if rate > acc.max_rate:
+                        acc.max_rate = rate
+                    if acc.first_rain is None:
+                        acc.first_rain = ts
+                    acc.last_rain = ts
+            elif kind == "gap":
+                _spread_gap_rain(days, prev_dt, dt_utc, mm)
+        prev_dt, prev_rain = dt_utc, rain_mm
 
-    temp_min = round(min(temps), 1) if temps else None
-    temp_max = round(max(temps), 1) if temps else None
-    temp_media = round(sum(temps) / len(temps), 1) if temps else None
-    helada = 1 if (temp_min is not None and temp_min <= 0.0) else 0
-
-    duration_min = 0
-    if first_rain_ts is not None and last_rain_ts is not None:
-        duration_min = max(1, int(round((last_rain_ts - first_rain_ts) / 60.0)))
-
-    return {
-        "lluvia_mm": round(rain_total, 1),
-        "temp_min": temp_min,
-        "temp_max": temp_max,
-        "temp_media": temp_media,
-        "helada": helada,
-        "max_rate_mmh": round(max_rate_mmh, 1),
-        "rain_duration_min": duration_min,
-        "num_lecturas": len(rows),
-    }
+    return days, window, last_dt
 
 
-def sync_daily_summary(db: Connection, now_utc: Optional[datetime] = None) -> int:
-    """
-    Sincroniza la tabla `resumen_diario` para todos los días completos anteriores a hoy (hora Madrid).
-    Solo escanea en `datos` a partir del último día ya consolidado (o desde el inicio si está vacía).
-    Devuelve el número de días insertados/actualizados.
-    """
-    ensure_summary_table(db)
-    now = now_utc or datetime.now(timezone.utc)
-    today_madrid = now.astimezone(MADRID_TZ).date()
-    today_start_utc = datetime(
-        today_madrid.year, today_madrid.month, today_madrid.day, tzinfo=MADRID_TZ
-    ).astimezone(timezone.utc)
-    today_start_iso = today_start_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")
+def _spread_gap_rain(days: Dict[date, _DayAcc], start: datetime, end: datetime, mm: float) -> None:
+    """Reparte `mm` de forma uniforme entre start y end por día local; crea los días vacíos del hueco."""
+    total_s = max((end - start).total_seconds(), 1.0)
+    d = start.astimezone(MADRID_TZ).date()
+    last = end.astimezone(MADRID_TZ).date()
+    while d <= last:
+        d_start, d_end = _madrid_day_bounds(d)
+        overlap = (min(end, d_end) - max(start, d_start)).total_seconds()
+        acc = days.get(d)
+        if acc is None:
+            acc = days[d] = _DayAcc()
+        if overlap > 0 and mm > 0:
+            acc.rain_est += mm * (overlap / total_s)
+        d += timedelta(days=1)
 
-    cur = db.cursor()
-    cur.execute("SELECT MAX(fecha) FROM resumen_diario")
-    row = cur.fetchone()
-    last_summarized_str = row[0] if row and row[0] else None
 
-    if last_summarized_str:
-        last_date = date.fromisoformat(last_summarized_str)
-        next_date = last_date + timedelta(days=1)
-        if next_date >= today_madrid:
-            return 0
-        start_utc = datetime(
-            next_date.year, next_date.month, next_date.day, tzinfo=MADRID_TZ
-        ).astimezone(timezone.utc)
-        start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")
-        cur.execute(
-            """
-            SELECT timestamp, temperatura, lluvia
-            FROM datos
-            WHERE timestamp >= ? AND timestamp < ?
-            ORDER BY timestamp ASC, id ASC
-            """,
-            (start_iso, today_start_iso),
-        )
-    else:
-        cur.execute(
-            """
-            SELECT timestamp, temperatura, lluvia
-            FROM datos
-            WHERE timestamp < ?
-            ORDER BY timestamp ASC, id ASC
-            """,
-            (today_start_iso,),
-        )
-
-    # Agrupación en streaming por bloques para mantener baja la RAM en Orange Pi
-    buckets: Dict[str, List[Tuple[datetime, Optional[float], Optional[float]]]] = {}
+def _iter_rows(cur) -> Iterator[Tuple[datetime, Optional[float], Optional[float]]]:
     while True:
         batch = cur.fetchmany(5000)
         if not batch:
-            break
+            return
         for ts_str, temp_raw, rain_raw in batch:
             dt_utc = parse_utc_timestamp(ts_str)
             if dt_utc is None:
                 continue
-            day_key = dt_utc.astimezone(MADRID_TZ).date().isoformat()
-            if day_key >= today_madrid.isoformat():
-                continue
-            temp_c = (temp_raw / SCALE_FACTOR) if temp_raw is not None else None
-            rain_mm = (rain_raw / SCALE_FACTOR) if rain_raw is not None else None
-            buckets.setdefault(day_key, []).append((dt_utc, temp_c, rain_mm))
+            yield (
+                dt_utc,
+                (temp_raw / SCALE_FACTOR) if temp_raw is not None else None,
+                (rain_raw / SCALE_FACTOR) if rain_raw is not None else None,
+            )
 
-    if not buckets:
+
+def _iso(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _load_carry(db: Connection, before_utc: datetime) -> Optional[Tuple[datetime, float]]:
+    row = db.execute(
+        "SELECT timestamp, lluvia FROM datos WHERE timestamp < ? AND lluvia IS NOT NULL "
+        "ORDER BY timestamp DESC, id DESC LIMIT 1",
+        (_iso(before_utc),),
+    ).fetchone()
+    if not row:
+        return None
+    dt = parse_utc_timestamp(row[0])
+    return (dt, row[1] / SCALE_FACTOR) if dt else None
+
+
+def sync_daily_summary(db: Connection, now_utc: Optional[datetime] = None) -> int:
+    """
+    Consolida en `resumen_diario` los días completos anteriores a hoy (hora Madrid).
+    En cada tanda nueva se recalculan también los últimos 7 días, porque la lluvia de un hueco puede
+    repartirse hacia atrás. Solo se escribe lo que cambia (menos desgaste del pendrive).
+    Devuelve el número de días nuevos o modificados.
+    """
+    ensure_summary_table(db)
+    now = now_utc or datetime.now(timezone.utc)
+    today = now.astimezone(MADRID_TZ).date()
+    today_start_utc, _ = _madrid_day_bounds(today)
+
+    cur = db.cursor()
+    last = cur.execute("SELECT MAX(fecha) FROM resumen_diario").fetchone()[0]
+    start_date: Optional[date] = None
+    if last:
+        last_date = date.fromisoformat(last)
+        if last_date + timedelta(days=1) >= today:
+            return 0
+        start_date = last_date - timedelta(days=ESTIMATE_MAX_GAP_DAYS)
+
+    if start_date is not None:
+        start_utc, _ = _madrid_day_bounds(start_date)
+        carry = _load_carry(db, start_utc)
+        cur.execute(
+            "SELECT timestamp, temperatura, lluvia FROM datos WHERE timestamp >= ? AND timestamp < ? "
+            "ORDER BY timestamp ASC, id ASC",
+            (_iso(start_utc), _iso(today_start_utc)),
+        )
+    else:
+        carry = None
+        cur.execute(
+            "SELECT timestamp, temperatura, lluvia FROM datos WHERE timestamp < ? ORDER BY timestamp ASC, id ASC",
+            (_iso(today_start_utc),),
+        )
+
+    days, _, _ = _fold_readings(_iter_rows(cur), carry)
+    records = {
+        d.isoformat(): acc.to_record()
+        for d, acc in days.items()
+        if d < today and (start_date is None or d >= start_date)
+    }
+    if not records:
         return 0
 
-    records_to_upsert = []
-    for day_key in sorted(buckets.keys()):
-        agg = _aggregate_day_rows(buckets[day_key])
-        records_to_upsert.append((
-            day_key,
-            agg["lluvia_mm"],
-            agg["temp_min"],
-            agg["temp_max"],
-            agg["temp_media"],
-            agg["helada"],
-            agg["max_rate_mmh"],
-            agg["rain_duration_min"],
-            agg["num_lecturas"],
-        ))
+    existing = {}
+    if start_date is not None:
+        for row in db.execute(
+            f"SELECT {', '.join(_SUMMARY_COLUMNS)} FROM resumen_diario WHERE fecha >= ?", (start_date.isoformat(),)
+        ):
+            existing[row[0]] = tuple(row[1:])
 
-    cur.executemany(
-        """
-        INSERT OR REPLACE INTO resumen_diario (
-            fecha, lluvia_mm, temp_min, temp_max, temp_media,
-            helada, max_rate_mmh, rain_duration_min, num_lecturas
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        records_to_upsert,
-    )
-    db.commit()
-    return len(records_to_upsert)
+    to_write = []
+    for fecha, rec in sorted(records.items()):
+        values = tuple(rec[c] for c in _SUMMARY_COLUMNS[1:])
+        if existing.get(fecha) != values:
+            to_write.append((fecha,) + values)
+
+    if to_write:
+        placeholders = ", ".join("?" for _ in _SUMMARY_COLUMNS)
+        db.executemany(
+            f"INSERT OR REPLACE INTO resumen_diario ({', '.join(_SUMMARY_COLUMNS)}) VALUES ({placeholders})",
+            to_write,
+        )
+        db.commit()
+    return len(to_write)
 
 
 def _compute_today_and_current_intensity(
     db: Connection, now_utc: datetime
-) -> Tuple[Dict[str, Any], float]:
-    """
-    Calcula el resumen en vivo de hoy (hora Madrid) y la intensidad actual de lluvia (mm/h)
-    leyendo únicamente las filas del día en curso en `datos`.
-    """
-    today_madrid = now_utc.astimezone(MADRID_TZ).date()
-    today_start_utc = datetime(
-        today_madrid.year, today_madrid.month, today_madrid.day, tzinfo=MADRID_TZ
-    ).astimezone(timezone.utc)
-    # Incluimos 35 min antes de medianoche por si la ventana de intensidad cruza las 00:00
-    query_start_utc = min(
-        today_start_utc,
-        now_utc - timedelta(minutes=CURRENT_RAIN_LOOKBACK_MINUTES + 5),
-    )
-    query_start_iso = query_start_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")
-
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """Resumen en vivo de hoy (hora Madrid) e intensidad actual (mm/h) con solo las lecturas de hoy."""
+    today = now_utc.astimezone(MADRID_TZ).date()
+    today_start_utc, _ = _madrid_day_bounds(today)
+    carry = _load_carry(db, today_start_utc)
     cur = db.cursor()
     cur.execute(
-        """
-        SELECT timestamp, temperatura, lluvia
-        FROM datos
-        WHERE timestamp >= ?
-        ORDER BY timestamp ASC, id ASC
-        """,
-        (query_start_iso,),
+        "SELECT timestamp, temperatura, lluvia FROM datos WHERE timestamp >= ? AND timestamp <= ? "
+        "ORDER BY timestamp ASC, id ASC",
+        (_iso(today_start_utc), _iso(now_utc + timedelta(minutes=5))),
     )
+    days, window, last_dt = _fold_readings(_iter_rows(cur), carry)
 
-    today_rows: List[Tuple[datetime, Optional[float], Optional[float]]] = []
-    recent_rain_rows: List[Tuple[datetime, float]] = []
-    recent_cutoff = now_utc - timedelta(minutes=CURRENT_RAIN_LOOKBACK_MINUTES)
+    acc = days.get(today)
+    record = acc.to_record() if acc is not None and acc.n > 0 else None
 
-    for ts_str, temp_raw, rain_raw in cur.fetchall():
-        dt_utc = parse_utc_timestamp(ts_str)
-        if dt_utc is None or dt_utc > now_utc + timedelta(minutes=5):
-            continue
-        temp_c = (temp_raw / SCALE_FACTOR) if temp_raw is not None else None
-        rain_mm = (rain_raw / SCALE_FACTOR) if rain_raw is not None else None
-
-        if dt_utc >= today_start_utc:
-            today_rows.append((dt_utc, temp_c, rain_mm))
-        if dt_utc >= recent_cutoff and rain_mm is not None:
-            recent_rain_rows.append((dt_utc, rain_mm))
-
-    today_agg = _aggregate_day_rows(today_rows)
-
-    # Intensidad actual: suma de deltas en los últimos 30 min extrapolada a mm/h
-    current_rate_mmh = 0.0
-    if len(recent_rain_rows) >= 2:
-        last_dt = recent_rain_rows[-1][0]
-        if (now_utc - last_dt).total_seconds() <= CURRENT_RAIN_STALE_MINUTES * 60:
-            rain_window = 0.0
-            for i in range(1, len(recent_rain_rows)):
-                prev_dt, prev_val = recent_rain_rows[i - 1]
-                curr_dt, curr_val = recent_rain_rows[i]
-                delta = compute_rain_delta(prev_val, curr_val, (curr_dt - prev_dt).total_seconds())
-                rain_window += delta
-            current_rate_mmh = round(rain_window * (60.0 / CURRENT_RAIN_LOOKBACK_MINUTES), 1)
-
-    return today_agg, current_rate_mmh
+    current_rate = 0.0
+    if last_dt is not None and (now_utc - last_dt).total_seconds() <= CURRENT_RAIN_STALE_MINUTES * 60:
+        cutoff = last_dt.timestamp() - RATE_WINDOW_SECONDS
+        recent = sum(mm for ts, mm in window if ts >= cutoff)
+        current_rate = round(recent * (3600.0 / RATE_WINDOW_SECONDS), 1)
+    return record, current_rate
 
 
 def get_agri_year_key(d: date) -> str:
@@ -370,11 +442,13 @@ def _summarize_range(
     max_rate = 0.0
     rain_days = 0
     frost_days = 0
+    known_days = 0
 
     for d in dates:
         rec = daily_map.get(d)
         if not rec:
             continue
+        known_days += 1
         r = rec.get("lluvia_mm") or 0.0
         rain_total += r
         if r >= 0.3:
@@ -400,6 +474,8 @@ def _summarize_range(
         "frost": (t_min is not None and t_min <= 0.0) or frost_days > 0,
         "frost_days": frost_days,
         "rain_days": rain_days,
+        "known_days": known_days,
+        "total_days": len(dates),
         "max_rate_mmh": round(max_rate, 1),
         "max_rate_class": classify_rain_intensity(max_rate)["label"],
     }
@@ -433,7 +509,7 @@ def build_analysis_payload(
     cur = db.cursor()
     cur.execute("""
         SELECT fecha, lluvia_mm, temp_min, temp_max, temp_media,
-               helada, max_rate_mmh, rain_duration_min, num_lecturas
+               helada, max_rate_mmh, rain_duration_min, num_lecturas, lluvia_estimada_mm
         FROM resumen_diario
         ORDER BY fecha ASC
     """)
@@ -449,11 +525,12 @@ def build_analysis_payload(
             "max_rate_mmh": float(row[6] or 0.0),
             "rain_duration_min": int(row[7] or 0),
             "num_lecturas": int(row[8] or 0),
+            "lluvia_estimada_mm": float(row[9] or 0.0),
         }
 
     # 3. Calcular hoy en vivo e intensidad actual
     today_agg, current_rate_mmh = _compute_today_and_current_intensity(db, now)
-    if today_agg["num_lecturas"] > 0:
+    if today_agg is not None:
         daily_map[today_madrid] = today_agg
 
     # 4. Periodos: Hoy, Ayer, Últimos 7 días, Último mes (30 días)
@@ -496,9 +573,14 @@ def build_analysis_payload(
             continue
         rec = daily_map[d]
         if rec["lluvia_mm"] >= USEFUL_RAIN_THRESHOLD_MM:
-            eff_rate = rec["max_rate_mmh"] if rec["max_rate_mmh"] > 0 else round(rec["lluvia_mm"] / 2.0, 1)
-            cls = classify_rain_intensity(eff_rate)
+            estimated = rec["lluvia_estimada_mm"] > 0.5 * rec["lluvia_mm"]
+            if estimated:
+                cls = {"label": "Estimada", "slug": "estimada",
+                       "description": "Cayó mientras la estación no enviaba datos"}
+            else:
+                cls = classify_rain_intensity(rec["max_rate_mmh"])
             last_useful = {
+                "estimated": estimated,
                 "threshold_mm": USEFUL_RAIN_THRESHOLD_MM,
                 "date": d.isoformat(),
                 "date_short": _format_short_date(d),
@@ -520,6 +602,7 @@ def build_analysis_payload(
     # Agrupar días por (agri_year, month_idx)
     agri_buckets: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
     ytd_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    ytd_days = current_agri_doy + 1  # días del año agrícola transcurridos hasta hoy (incluido)
 
     for d, rec in daily_map.items():
         if d > today_madrid:
@@ -541,6 +624,8 @@ def build_analysis_payload(
         is_current = ykey == current_agri_key
 
         rain_monthly: List[Optional[float]] = []
+        rain_coverage: List[Optional[float]] = []
+        temp_coverage: List[Optional[float]] = []
         rain_cumulative: List[Optional[float]] = []
         temp_min_list: List[Optional[float]] = []
         temp_max_list: List[Optional[float]] = []
@@ -553,6 +638,8 @@ def build_analysis_payload(
         for midx in range(12):
             if is_current and midx > current_month_idx:
                 rain_monthly.append(None)
+                rain_coverage.append(None)
+                temp_coverage.append(None)
                 rain_cumulative.append(None)
                 temp_min_list.append(None)
                 temp_max_list.append(None)
@@ -561,6 +648,14 @@ def build_analysis_payload(
                 continue
 
             recs = m_map.get(midx, [])
+            month_year = int(ykey[:4]) + (1 if midx >= 3 else 0)
+            month_num = AGRI_MONTH_NUMS[midx]
+            days_in_month = calendar.monthrange(month_year, month_num)[1]
+            if is_current and midx == current_month_idx:
+                days_in_month = today_madrid.day  # solo los días transcurridos
+            rain_coverage.append(round(min(1.0, len(recs) / days_in_month), 2))
+            temp_days = sum(1 for r in recs if r["temp_media"] is not None)
+            temp_coverage.append(round(min(1.0, temp_days / days_in_month), 2))
             if recs:
                 has_started = True
                 m_rain = round(sum(r["lluvia_mm"] for r in recs), 1)
@@ -573,17 +668,19 @@ def build_analysis_payload(
 
                 rain_monthly.append(m_rain)
                 rain_cumulative.append(running_rain)
-                temp_min_list.append(round(sum(mins) / len(mins), 1) if mins else None)
-                temp_max_list.append(round(sum(maxs) / len(maxs), 1) if maxs else None)
-                temp_mean_list.append(round(sum(means) / len(means), 1) if means else None)
+                enough = len(means) >= STAT_MIN_TEMP_DAYS
+                temp_min_list.append(round(sum(mins) / len(mins), 1) if mins and enough else None)
+                temp_max_list.append(round(sum(maxs) / len(maxs), 1) if maxs and enough else None)
+                temp_mean_list.append(round(sum(means) / len(means), 1) if means and enough else None)
                 frost_monthly.append(frosts)
             else:
-                rain_monthly.append(0.0 if has_started else None)
+                # Mes sin ningún dato: es "sin datos", no "0 mm"
+                rain_monthly.append(None)
                 rain_cumulative.append(running_rain if has_started else None)
                 temp_min_list.append(None)
                 temp_max_list.append(None)
                 temp_mean_list.append(None)
-                frost_monthly.append(0 if has_started else None)
+                frost_monthly.append(None)
 
         # Métricas comparables a la misma fecha del año agrícola (Oct 1 -> hoy)
         ytd_recs = ytd_buckets.get(ykey, [])
@@ -591,10 +688,13 @@ def build_analysis_payload(
         ytd_means = [r["temp_media"] for r in ytd_recs if r["temp_media"] is not None]
         ytd_temp_mean = round(sum(ytd_means) / len(ytd_means), 1) if ytd_means else None
         ytd_frost = sum(1 for r in ytd_recs if r["helada"])
+        ytd_temp_days = len(ytd_means)
         total_rain = round(sum(v for v in rain_monthly if v is not None), 1)
 
         years_payload[ykey] = {
             "rain_monthly": rain_monthly,
+            "rain_coverage": rain_coverage,
+            "temp_coverage": temp_coverage,
             "rain_cumulative": rain_cumulative,
             "temp_min": temp_min_list,
             "temp_max": temp_max_list,
@@ -604,6 +704,8 @@ def build_analysis_payload(
             "ytd_rain": ytd_rain,
             "ytd_temp_mean": ytd_temp_mean,
             "ytd_frost_days": ytd_frost,
+            "ytd_rain_coverage": round(min(1.0, len(ytd_recs) / ytd_days), 2),
+            "ytd_temp_coverage": round(min(1.0, ytd_temp_days / ytd_days), 2),
         }
 
     payload = {
@@ -615,6 +717,7 @@ def build_analysis_payload(
         "last_useful_rain": last_useful,
         "agricultural_years": {
             "months": AGRI_MONTH_LABELS,
+            "min_coverage": MIN_MONTH_COVERAGE,
             "current_year": current_agri_key,
             "current_month_index": current_month_idx,
             "available_years": list(years_payload.keys()),
