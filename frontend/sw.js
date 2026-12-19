@@ -1,4 +1,4 @@
-const CACHE_NAME = "meteo-pwa-v4";
+const CACHE_NAME = "meteo-pwa-v5";
 const STATIC_ASSETS = [
   "/meteo/",
   "/meteo/analisis",
@@ -27,10 +27,30 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  // Los endpoints /api/* se consultan en vivo a la estacion meteorologica
-  if (event.request.url.includes("/api/")) {
+  const url = new URL(event.request.url);
+
+  // Los endpoints /api/* se consultan siempre en vivo
+  if (url.pathname.includes("/api/")) {
     return;
   }
+
+  // Navegación HTML: Network-First para reflejar cambios al instante, con fallback a caché offline
+  if (event.request.mode === "navigate" || url.pathname === "/meteo/" || url.pathname === "/meteo/analisis") {
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          if (response && response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
+  // Estáticos: Cache-First (subir CACHE_NAME al cambiar styles.css / *.js)
   event.respondWith(
     caches.match(event.request).then((cached) => cached || fetch(event.request))
   );
