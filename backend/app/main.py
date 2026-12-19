@@ -31,6 +31,7 @@ from .utils import (
     DB_PATH,
     get_db_path
 )
+from .analysis import build_analysis_payload, sync_daily_summary
 
 # Configuración de rutas
 APP_DIR = pathlib.Path(__file__).resolve().parent
@@ -59,6 +60,13 @@ async def lifespan(app: FastAPI):
         active_db = get_db_path()
         print(f"[DB] Base de datos activa: {active_db}")
         init_db()
+        conn = sqlite3.connect(active_db, check_same_thread=False)
+        try:
+            synced = sync_daily_summary(conn)
+            if synced:
+                print(f"[DB] resumen_diario sincronizado: {synced} días consolidados")
+        finally:
+            conn.close()
     except Exception as e:
         print(f"Error inicializando la base de datos: {e}")
     yield
@@ -177,6 +185,19 @@ async def api_recientes(db: Connection = Depends(get_db)):
         latest_record['rain_accumulated'] = latest_record.get('lluvia', 0.0)
 
     return latest_record
+
+
+@app.get("/meteo/api/analisis")
+@app.get("/api/analisis")
+async def api_analisis(db: Connection = Depends(get_db)):
+    """
+    Devuelve el análisis agrometeorológico completo:
+    - Periodos recientes (hoy, ayer, 7 días, 30 días) con lluvia y Tª mín/máx
+    - Intensidad actual y máxima con escala de campo (Mojabobos -> Diluvio)
+    - Última lluvia útil (>= 2 L/m²)
+    - Comparativa de Año Agrícola (Oct -> Sep) para lluvia y temperatura
+    """
+    return build_analysis_payload(db, db_cache_key=str(get_db_path()))
 
 
 @app.post("/meteo/api/raw-data", status_code=200)
