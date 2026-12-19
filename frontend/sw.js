@@ -1,9 +1,10 @@
-const CACHE_NAME = "meteo-pwa-v3";
+const CACHE_NAME = "meteo-pwa-v4";
 const STATIC_ASSETS = [
   "/meteo/",
   "/meteo/analisis",
   "/meteo/static/styles.css",
   "/meteo/static/app.js",
+  "/meteo/static/analisis.js",
   "/meteo/static/favicon.ico",
   "/meteo/static/icon-192.png",
   "/meteo/static/icon-512.png",
