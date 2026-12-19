@@ -6,6 +6,7 @@ Ingesta binaria de datos de ESP32, visualización en tiempo real y descarga stre
 import os
 import io
 import csv
+import json
 import sqlite3
 import pathlib
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ from contextlib import asynccontextmanager
 from sqlite3 import Connection
 
 from fastapi import FastAPI, HTTPException, Header, Request, Depends
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
@@ -38,6 +39,8 @@ FRONTEND_DIR = PROJECT_ROOT / "frontend"
 STATIC_FILES_PATH = FRONTEND_DIR / "static"
 LOG_FILE = APP_DIR / "eventos.log"
 ENV_PATH = APP_DIR / "secrets.env"
+FIRMWARE_DIR = PROJECT_ROOT / "firmware_releases"
+RESTART_FLAG_FILE = APP_DIR / "restart_pending.flag"
 
 # Cargar variables de entorno
 load_dotenv(dotenv_path=ENV_PATH)
@@ -215,6 +218,12 @@ async def raw_data(
 
         if data and "temperatura" in data:
             insert_data(db, data, str(hex_log), rssi_val, uptime_val)
+            if RESTART_FLAG_FILE.exists():
+                try:
+                    RESTART_FLAG_FILE.unlink()
+                except OSError:
+                    pass
+                return {"status": "ok", "command": "restart"}
             return {"status": "ok"}
         else:
             debugprint("Error decodificando payload (Checksum o estructura inválida).", debug_flag=DEBUGFLAG)
@@ -337,3 +346,92 @@ async def ver_logs():
         return Response(content, media_type="text/plain")
     except Exception:
         return Response("Error de lectura de archivo de log.", media_type="text/plain")
+
+
+# GESTIÓN Y SERVICIO DE FIRMWARE OTA
+
+@app.get("/api/firmware/version")
+@app.get("/meteo/api/firmware/version")
+async def get_firmware_version(
+    current: Optional[str] = None,
+    authorized: bool = Depends(verify_token)
+):
+    """
+    Comprueba si existe una versión de firmware superior a la actual para actualización OTA.
+    """
+    FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
+    version_file = FIRMWARE_DIR / "version.json"
+    if not version_file.exists():
+        return {
+            "update_available": False,
+            "current_version": current,
+            "latest_version": current or "unknown",
+            "message": "No hay releases configuradas."
+        }
+
+    try:
+        data = json.loads(version_file.read_text(encoding="utf-8"))
+        latest_version = data.get("version", "")
+        update_available = bool(latest_version and latest_version != current)
+        return {
+            "update_available": update_available,
+            "current_version": current,
+            "latest_version": latest_version,
+            "download_url": "/api/firmware/latest.bin" if update_available else None
+        }
+    except Exception as e:
+        return {"update_available": False, "error": str(e)}
+
+
+@app.get("/api/firmware/latest.bin")
+@app.get("/meteo/api/firmware/latest.bin")
+async def download_firmware(
+    token: Optional[str] = None,
+    authorization: Optional[str] = Header(None)
+):
+    """
+    Descarga del binario compilado de firmware para ESP32 OTA.
+    Acepta cabecera Bearer o query parameter ?token=.
+    """
+    valid = False
+    if authorization and authorization == f"Bearer {API_TOKEN}":
+        valid = True
+    elif token and token == API_TOKEN:
+        valid = True
+
+    if not valid:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    firmware_bin = FIRMWARE_DIR / "latest.bin"
+    if not firmware_bin.exists():
+        raise HTTPException(status_code=404, detail="Binario de firmware no disponible.")
+
+    return FileResponse(
+        firmware_bin,
+        media_type="application/octet-stream",
+        filename="firmware.bin"
+    )
+
+
+@app.post("/api/esp/restart")
+@app.post("/meteo/api/esp/restart")
+async def trigger_esp_restart(
+    authorized: bool = Depends(verify_token)
+):
+    """
+    Programa una orden de reinicio remoto para el ESP32.
+    Se despachará en la siguiente transmisión de telemetría (< 48s).
+    """
+    try:
+        RESTART_FLAG_FILE.touch()
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{timestamp} UTC]: [CMD] Reinicio remoto programado por usuario\n")
+        return {
+            "status": "restart_queued",
+            "message": "Orden de reinicio programada. El ESP32 se reiniciará en la próxima transmisión (< 48s)."
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error programando reinicio: {e}")
+
+

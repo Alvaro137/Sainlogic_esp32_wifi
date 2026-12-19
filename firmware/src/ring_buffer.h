@@ -1,12 +1,5 @@
 /**
  * Bit packed ring buffer for sampling digital value on a pin
- *
- * Does not handle overflow or underflow at all.
- *
- * Sampler is interrupt safe
- *
- * Defining DEBUG_SAMPLER stops the buffer from wrapping allowing for a
- * one shot sampling from a reset call.
  */
 
 #ifndef RING_BUFFER_H
@@ -16,11 +9,11 @@
 
 #define SAMPLE_LEN 10240 // Number of bits in the ring buffer
 
-// The digital been to sample in the sample function
+// The digital pin to sample in the sample function
 void set_sample_pin(uint8_t pin);
 
-// Callback for ISR or polling to add samples to buffer
-bool IRAM_ATTR sample_input(void *arg);
+// Callback for timer ISR to add samples to buffer
+bool sample_input(void *arg);
 
 // How many samples are in buffer
 size_t num_samples();
@@ -36,4 +29,4 @@ void reset_sampler();
 const uint8_t *get_sample_buffer();
 #endif
 
-#endif
+#endif // RING_BUFFER_H

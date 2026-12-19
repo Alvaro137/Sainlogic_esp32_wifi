@@ -2,17 +2,16 @@
 #define SECRETS_H
 
 // Configuración de WiFi
-#define WIFI_SSID       "."               // Nombre de tu red WiFi
-#define WIFI_PASSWORD   "."       // Contraseña de tu red
+#define WIFI_SSID       "MI_WIFI"               // Nombre de la red WiFi
+#define WIFI_PASSWORD   "PASSWORD_WIFI"         // Contraseña de la red
 
-//#define THINGSPEAK_CHANNEL      1          // Tu número de canal en ThingSpeak
-//#define THINGSPEAK_WRITE_API_KEY  "90J22DQBTZEO9P65"  // Tu clave de escritura (16 char)
+// URL de la API del servidor (Cloudflare Tunnel - sin slash final)
+#define SERVER_URL      "https://meteo.alvaro137.com"
 
-// URL de tu API (sin slash final)
-#define SERVER_URL "."
+// Token que valida la autenticación Bearer (coincide con API_TOKEN en FastAPI)
+#define API_TOKEN_ESP   "TU_TOKEN_SECRETO"
 
-// Token que valida el POST (debe coincidir con API_TOKEN en FastAPI)
-#define API_TOKEN_ESP "."
-
+// Versión de firmware para comprobación OTA
+#define FIRMWARE_VERSION "2.2.0"
 
 #endif // SECRETS_H
